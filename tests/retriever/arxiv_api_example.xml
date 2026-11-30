@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link href="http://arxiv.org/api/query?search_query=test" rel="self" type="application/atom+xml"/>
+  <title type="html">ArXiv Query: search_query=test</title>
+  <id>http://arxiv.org/api/abc123</id>
+  <updated>2026-11-29T20:00:00Z</updated>
+  <opensearch:totalResults xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">5</opensearch:totalResults>
+  <opensearch:startIndex xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">0</opensearch:startIndex>
+  <opensearch:itemsPerPage xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">100</opensearch:itemsPerPage>
+
+  <entry>
+    <id>http://arxiv.org/abs/2611.00001v1</id>
+    <updated>2026-11-29T18:00:00Z</updated>
+    <published>2026-11-29T18:00:00Z</published>
+    <title>AI Paper One</title>
+    <summary>  Abstract one. </summary>
+    <author><name>Alice Alpha</name></author>
+    <author><name>Bob Beta</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.AI" label="Artificial Intelligence"/>
+    <category term="cs.AI"/>
+    <link href="http://arxiv.org/abs/2611.00001v1" rel="alternate" type="text/html"/>
+    <link href="http://arxiv.org/pdf/2611.00001v1" rel="related" type="application/pdf" title="pdf"/>
+    <arxiv:comment xmlns:arxiv="http://arxiv.org/schemas/atom">10 pages</arxiv:comment>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2611.00002v2</id>
+    <updated>2026-11-29T17:00:00Z</updated>
+    <published>2026-11-28T17:00:00Z</published>
+    <title>Vision Paper Two</title>
+    <summary>Abstract two.</summary>
+    <author><name>Carol Gamma</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.CV" label="Computer Vision"/>
+    <category term="cs.CV"/>
+    <link href="http://arxiv.org/abs/2611.00002v2" rel="alternate" type="text/html"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2611.00003v1</id>
+    <updated>2026-11-29T16:00:00Z</updated>
+    <published>2026-11-29T16:00:00Z</published>
+    <title>Unrelated Paper Three</title>
+    <summary>Abstract three.</summary>
+    <author><name>Dave Delta</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.CL" label="Computation and Language"/>
+    <category term="cs.CL"/>
+    <link href="http://arxiv.org/abs/2611.00003v1" rel="alternate" type="text/html"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2611.00004v1</id>
+    <updated>2026-11-29T15:00:00Z</updated>
+    <published>2026-11-29T15:00:00Z</published>
+    <title>Cross-Listed Paper Four</title>
+    <summary>Abstract four.</summary>
+    <author><name>Eve Epsilon</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.CL" label="Computation and Language"/>
+    <category term="cs.CL"/>
+    <category term="cs.AI"/>
+    <link href="http://arxiv.org/abs/2611.00004v1" rel="alternate" type="text/html"/>
+  </entry>
+
+  <entry>
+    <id>http://arxiv.org/abs/2611.00001v1</id>
+    <updated>2026-11-29T19:00:00Z</updated>
+    <published>2026-11-29T18:00:00Z</published>
+    <title>AI Paper One (exact duplicate id)</title>
+    <summary>Abstract one, revised.</summary>
+    <author><name>Alice Alpha</name></author>
+    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.AI" label="Artificial Intelligence"/>
+    <category term="cs.AI"/>
+    <link href="http://arxiv.org/abs/2611.00001v1" rel="alternate" type="text/html"/>
+  </entry>
+</feed>

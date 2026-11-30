@@ -5,6 +5,8 @@ on:
 jobs:
   calculate-and-send:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -30,6 +32,18 @@ jobs:
           echo "Use AI config: "
           cat config/custom.yaml
           uv run src/zotero_arxiv_daily/main.py
+      - name: Commit AI window state
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .github/state
+          if git diff --staged --quiet; then
+            echo "No AI window state changes to commit"
+          else
+            git commit -m "chore: advance AI arxiv retrieval window [skip ci]"
+            git push
+          fi
       - name: Run HEP papers
         env:
           ZOTERO_ID: ${{ secrets.ZOTERO_ID }}
@@ -45,3 +59,15 @@ jobs:
           echo "Use HEP config: "
           cat config/custom.yaml
           uv run src/zotero_arxiv_daily/main.py
+      - name: Commit HEP window state
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .github/state
+          if git diff --staged --quiet; then
+            echo "No HEP window state changes to commit"
+          else
+            git commit -m "chore: advance HEP arxiv retrieval window [skip ci]"
+            git push
+          fi

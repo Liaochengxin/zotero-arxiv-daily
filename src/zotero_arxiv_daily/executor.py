@@ -121,4 +121,9 @@ class Executor:
         logger.info("Sending email...")
         email_content = render_email(reranked_papers)
         send_email(self.config, email_content)
+        # Record retrieved papers as sent only after the email is out, so a
+        # failed run re-retrieves the same papers next time instead of skipping them.
+        for source, retriever in self.retrievers.items():
+            if hasattr(retriever, "mark_sent"):
+                retriever.mark_sent([p for p in all_papers if p.source == source])
         logger.info("Email sent successfully")

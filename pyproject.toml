@@ -38,6 +38,7 @@ explicit = true
 
 [tool.pytest.ini_options]
 addopts = "-m 'not slow'"
+pythonpath = ["src"]
 markers = [
     "slow: tests that are slow (e.g. download models)",
 ]

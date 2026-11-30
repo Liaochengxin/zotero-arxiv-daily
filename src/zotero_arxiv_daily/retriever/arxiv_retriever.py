@@ -4,7 +4,9 @@ from arxiv import Result as ArxivResult
 from ..protocol import Paper
 from ..utils import extract_markdown_from_pdf, extract_tex_code_from_tar
 import calendar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 import multiprocessing
 import os
 from queue import Empty
@@ -13,6 +15,7 @@ from tempfile import TemporaryDirectory
 import time
 from time import sleep
 from typing import Any, Callable, TypeVar
+from urllib.parse import quote_plus
 from loguru import logger
 import requests
 import feedparser
@@ -23,6 +26,16 @@ T = TypeVar("T")
 DOWNLOAD_TIMEOUT = (10, 60)
 PDF_EXTRACT_TIMEOUT = 180
 TAR_EXTRACT_TIMEOUT = 180
+
+API_PAGE_SIZE = 100
+MAX_RAW_PAPERS = 2000
+RETRY_NUM = 5
+RETRY_DELAY_SECONDS = 5
+# The export API's submittedDate index lags a few days behind real-time
+# submissions; the lookback must comfortably exceed that lag.
+LOOKBACK_DAYS = 7
+PRUNE_SLACK_DAYS = 7
+STATE_DIR = os.path.join(".github", "state")
 
 HTML_TAG_PATTERN = re.compile(
     r"</?(?:p|a|span|div|b|i|strong|em|br|hr|h[1-6]|ul|ol|li|sub|sup|table|tr|td|th)\b(?:\s+[^>]*)?/?>",
@@ -148,9 +161,33 @@ def _parse_entry_time(struct_time: Any) -> datetime:
     return datetime.min.replace(tzinfo=timezone.utc)
 
 
+def _extract_paper_id(raw_id: str) -> str:
+    """Extract the bare arXiv id (e.g. 2611.12345v1) from RSS or API entry ids."""
+    if raw_id.startswith("oai:arXiv.org:"):
+        return raw_id.removeprefix("oai:arXiv.org:")
+    match = re.search(r"arxiv\.org/abs/([^\s?#]+)", raw_id)
+    if match:
+        return match.group(1)
+    return raw_id
+
+
+def _versionless_paper_id(raw_id: str) -> str:
+    """Version-insensitive paper id used for de-duplication across sources."""
+    return re.sub(r"v\d+$", "", _extract_paper_id(raw_id))
+
+
+def build_search_query(categories: list[str], window_start: datetime, window_end: datetime) -> str:
+    """Build an arXiv API query filtering by categories and submission window."""
+    cat_clause = " OR ".join(f"cat:{category}" for category in categories)
+    time_clause = (
+        f"submittedDate:[{window_start:%Y%m%d%H%M} TO {window_end:%Y%m%d%H%M}]"
+    )
+    return f"({cat_clause}) AND {time_clause}"
+
+
 def _entry_to_arxiv_result(entry: Any) -> ArxivResult:
     raw_id = getattr(entry, "id", "") or ""
-    paper_id = raw_id.removeprefix("oai:arXiv.org:")
+    paper_id = _extract_paper_id(raw_id)
     title_raw = getattr(entry, "title", "") or ""
     title = " ".join(title_raw.split())
 
@@ -214,16 +251,174 @@ class ArxivRetriever(BaseRetriever):
         if self.config.source.arxiv.category is None:
             raise ValueError("category must be specified for arxiv.")
 
+    def _state_file_path(self) -> str:
+        configured = self.retriever_config.get("window_state_file", None)
+        if configured:
+            return str(configured)
+        # Distinct default per category set so multiple arXiv-based configs
+        # (e.g. AI and HEP) keep independent state.
+        digest = hashlib.sha256(
+            ",".join(sorted(self.retriever_config.category)).encode("utf-8")
+        ).hexdigest()[:8]
+        return os.path.join(STATE_DIR, f"arxiv_window_{digest}.json")
+
+    def _read_state(self) -> dict:
+        path = self._state_file_path()
+        if os.path.exists(path):
+            try:
+                with open(path) as file:
+                    state = json.load(file)
+                if isinstance(state, dict):
+                    return state
+            except Exception as exc:
+                logger.warning(f"Invalid arxiv retrieval state file {path}: {exc}")
+        else:
+            logger.info(f"No arxiv retrieval state file at {path}; starting fresh")
+        return {}
+
+    def _sent_ids(self, state: dict) -> dict[str, str]:
+        return state.get("sent_ids") or {}
+
+    def mark_sent(self, papers: list[Paper]) -> None:
+        """Record retrieved papers as sent and prune stale entries.
+
+        Called by the executor only after the email was sent successfully, so a
+        failed run re-retrieves the same papers next time instead of skipping them.
+        """
+        state = self._read_state()
+        sent_ids = self._sent_ids(state)
+        now = datetime.now(timezone.utc)
+        for paper in papers:
+            paper_id = _versionless_paper_id(paper.url)
+            sent_ids[paper_id] = now.date().isoformat()
+        # Drop entries older than the lookback window plus slack; they can no
+        # longer be returned by the query anyway.
+        stale_before = (now - timedelta(days=LOOKBACK_DAYS + PRUNE_SLACK_DAYS)).date().isoformat()
+        sent_ids = {pid: date for pid, date in sent_ids.items() if date >= stale_before}
+        state["sent_ids"] = sent_ids
+        state.pop("query_since", None)
+        path = self._state_file_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as file:
+            json.dump(state, file)
+        logger.info(f"Recorded {len(papers)} sent papers in {path} ({len(sent_ids)} tracked)")
+
+    def _query_start(self, state: dict) -> datetime:
+        # One-shot start override for the first run after a fresh setup.
+        if since := state.get("query_since"):
+            try:
+                start = datetime.fromisoformat(since)
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                logger.info(f"Using query_since override from state: {start.isoformat()}")
+                return start
+            except Exception as exc:
+                logger.warning(f"Invalid query_since in state file: {exc}")
+        return datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
+
+    def _fetch_entries(self, query: str) -> list[Any]:
+        entries: list[Any] = []
+        start_index = 0
+        while True:
+            url = (
+                "https://export.arxiv.org/api/query?"
+                f"search_query={quote_plus(query)}"
+                f"&start={start_index}&max_results={API_PAGE_SIZE}"
+                "&sortBy=submittedDate&sortOrder=descending"
+            )
+            page = None
+            for attempt in range(RETRY_NUM):
+                page = feedparser.parse(url)
+                status = getattr(page, "status", None)
+                bozo = getattr(page, "bozo", False)
+                bozo_exc = getattr(page, "bozo_exception", None)
+                is_http_error = status is not None and status >= 400
+                is_parser_error = bool(bozo and not getattr(page, "entries", None))
+
+                if not is_http_error and not is_parser_error:
+                    break
+
+                error_msg = f"status={status}" if status is not None else f"bozo_exception={bozo_exc}"
+                if attempt < RETRY_NUM - 1:
+                    logger.warning(
+                        f"Failed to fetch arxiv API page at start={start_index} ({error_msg}), "
+                        f"retrying in {RETRY_DELAY_SECONDS}s..."
+                    )
+                    sleep(RETRY_DELAY_SECONDS)
+            else:
+                status = getattr(page, "status", None)
+                bozo_exc = getattr(page, "bozo_exception", None)
+                raise RuntimeError(
+                    f"Failed to fetch arxiv API results after {RETRY_NUM} attempts "
+                    f"(start={start_index}, status={status}, bozo_exception={bozo_exc})"
+                )
+
+            page_entries = getattr(page, "entries", None) or []
+            if not page_entries:
+                break
+            entries.extend(page_entries)
+            if len(page_entries) < API_PAGE_SIZE:
+                break
+            start_index += API_PAGE_SIZE
+            if start_index >= MAX_RAW_PAPERS:
+                logger.warning(
+                    f"Window contains more than {MAX_RAW_PAPERS} submissions; "
+                    "truncating retrieval to the most recent ones."
+                )
+                break
+        return entries
+
     def _retrieve_raw_papers(self) -> list[ArxivResult]:
-        query = '+'.join(self.config.source.arxiv.category)
-        include_cross_list = self.config.source.arxiv.get("include_cross_list", False)
+        categories = list(self.retriever_config.category)
+        include_cross_list = self.retriever_config.get("include_cross_list", False)
+        state = self._read_state()
+        query_start = self._query_start(state)
+        query_end = datetime.now(timezone.utc)
+
+        query = build_search_query(categories, query_start, query_end)
+        logger.info(
+            f"Querying arXiv submissions in [{query_start.isoformat()}, {query_end.isoformat()}]"
+        )
+        entries = self._fetch_entries(query)
+        # The export API's submittedDate index lags a few days behind, so the
+        # RSS feed is merged in to keep same-day coverage; its failure is
+        # non-fatal because the API backfill catches anything it missed.
+        try:
+            entries = entries + self._fetch_rss_entries()
+        except Exception as exc:
+            logger.warning(f"Failed to fetch arxiv RSS feed (continuing with API results): {exc}")
+
+        sent_ids = self._sent_ids(state)
+        allowed_categories = set(categories)
+        raw_papers = []
+        seen_paper_ids = set()
+        for entry in entries:
+            result = _entry_to_arxiv_result(entry)
+            paper_id = _versionless_paper_id(getattr(entry, "id", "") or "")
+            if paper_id in seen_paper_ids or paper_id in sent_ids:
+                continue
+            seen_paper_ids.add(paper_id)
+            if include_cross_list:
+                if not (set(result.categories) & allowed_categories):
+                    continue
+            elif result.primary_category not in allowed_categories:
+                continue
+            raw_papers.append(result)
+
+        if self.config.executor.debug:
+            raw_papers = raw_papers[:10]
+
+        logger.info(f"Retrieved {len(raw_papers)} raw papers not sent before")
+        return raw_papers
+
+    def _fetch_rss_entries(self) -> list[Any]:
+        categories = list(self.retriever_config.category)
+        include_cross_list = self.retriever_config.get("include_cross_list", False)
+        query = '+'.join(categories)
         rss_url = f"https://rss.arxiv.org/atom/{query}"
 
-        # Get latest papers from arxiv RSS feed with retry
-        retry_num = 5
-        delay_time = 5
         feed = None
-        for attempt in range(retry_num):
+        for attempt in range(RETRY_NUM):
             feed = feedparser.parse(rss_url)
             status = getattr(feed, "status", None)
             bozo = getattr(feed, "bozo", False)
@@ -234,7 +429,6 @@ class ArxivRetriever(BaseRetriever):
             if title and "Feed error for query" in title:
                 raise Exception(f"Invalid ARXIV_QUERY: {query}.")
 
-            # Validate HTTP status and parser state before accepting the feed
             is_http_error = status is not None and status >= 400
             is_parser_error = bool(bozo and not getattr(feed, "entries", None))
             has_valid_feed = bool(feed_meta and title and not is_http_error and not is_parser_error)
@@ -243,39 +437,22 @@ class ArxivRetriever(BaseRetriever):
                 break
 
             error_msg = f"status={status}" if status is not None else f"bozo_exception={bozo_exc}"
-            if attempt < retry_num - 1:
+            if attempt < RETRY_NUM - 1:
                 logger.warning(
-                    f"Failed to fetch valid arxiv RSS feed ({error_msg}), retrying in {delay_time}s..."
+                    f"Failed to fetch valid arxiv RSS feed ({error_msg}), retrying in {RETRY_DELAY_SECONDS}s..."
                 )
-                sleep(delay_time)
+                sleep(RETRY_DELAY_SECONDS)
         else:
-            status = getattr(feed, "status", None)
-            bozo_exc = getattr(feed, "bozo_exception", None)
             raise RuntimeError(
-                f"Failed to fetch valid arxiv RSS feed from {rss_url} after {retry_num} attempts "
-                f"(status={status}, bozo_exception={bozo_exc})"
+                f"Failed to fetch valid arxiv RSS feed from {rss_url} after {RETRY_NUM} attempts "
+                f"(status={getattr(feed, 'status', None)}, bozo_exception={getattr(feed, 'bozo_exception', None)})"
             )
 
         allowed_announce_types = {"new", "cross"} if include_cross_list else {"new"}
-        target_entries = [
+        return [
             i for i in feed.entries
             if i.get("arxiv_announce_type", "new") in allowed_announce_types
         ]
-        if self.config.executor.debug:
-            target_entries = target_entries[:10]
-
-        seen_paper_ids = set()
-        raw_papers = []
-        for entry in target_entries:
-            raw_id = getattr(entry, "id", "") or ""
-            paper_id = raw_id.removeprefix("oai:arXiv.org:")
-            if paper_id and paper_id in seen_paper_ids:
-                continue
-            if paper_id:
-                seen_paper_ids.add(paper_id)
-            raw_papers.append(_entry_to_arxiv_result(entry))
-
-        return raw_papers
 
     def convert_to_paper(self, raw_paper: ArxivResult) -> Paper:
         title = raw_paper.title

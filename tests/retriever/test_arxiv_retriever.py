@@ -1,11 +1,18 @@
 """Tests for ArxivRetriever."""
 
+import os
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import feedparser
 
-from zotero_arxiv_daily.retriever.arxiv_retriever import ArxivRetriever, _run_with_hard_timeout
+from zotero_arxiv_daily.retriever.arxiv_retriever import (
+    ArxivRetriever,
+    _extract_paper_id,
+    _run_with_hard_timeout,
+    build_search_query,
+)
 import zotero_arxiv_daily.retriever.arxiv_retriever as arxiv_retriever
 
 
@@ -18,13 +25,21 @@ def _raise_runtime_error() -> None:
     raise RuntimeError("boom")
 
 
-def test_arxiv_retriever(config, mock_feedparser, monkeypatch):
+def _use_state_file(monkeypatch, tmp_path) -> str:
+    """Point the retriever's window state at a per-test path."""
+    state_path = str(tmp_path / "arxiv_window_state.txt")
+    monkeypatch.setattr(ArxivRetriever, "_state_file_path", lambda self: state_path)
+    return state_path
+
+
+def test_arxiv_retriever(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
     monkeypatch.setattr("zotero_arxiv_daily.retriever.base.sleep", lambda _: None)
 
-    new_entries = [
-        e for e in mock_feedparser.entries
-        if e.get("arxiv_announce_type", "new") == "new"
-    ]
+    # Default fixture: primary categories cs.AI / cs.CV are kept, the pure
+    # cs.CL entry is dropped as a non-cross-list, and the duplicated id is
+    # de-duplicated.
+    expected_titles = {"AI Paper One", "Vision Paper Two"}
 
     # Skip file downloads in convert_to_paper
     monkeypatch.setattr(arxiv_retriever, "extract_text_from_html", lambda paper: None)
@@ -34,11 +49,10 @@ def test_arxiv_retriever(config, mock_feedparser, monkeypatch):
     retriever = ArxivRetriever(config)
     papers = retriever.retrieve_papers()
 
-    assert len(papers) == len(new_entries)
-    assert set(p.title for p in papers) == set(e.title for e in new_entries)
-    # Categories come from the RSS fixture tags (no arxiv.Client involved)
+    assert set(p.title for p in papers) == expected_titles
+    # Categories come from the fixture tags (no arxiv.Client involved)
     categories_by_title = {
-        e.title: [t["term"] for t in e.tags] for e in new_entries
+        e.title: [t["term"] for t in e.tags] for e in mock_feedparser.entries
     }
     assert all(p.categories == categories_by_title[p.title] for p in papers)
 
@@ -191,19 +205,20 @@ def test_entry_to_arxiv_result():
     assert result_with_journal_ref.journal_ref == "Phys. Rev. Lett. 120, 012345 (2025)"
 
 
-def test_retrieve_raw_papers_cross_list(config, mock_feedparser, monkeypatch):
+def test_retrieve_raw_papers_cross_list(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
     monkeypatch.setattr(config.source.arxiv, "include_cross_list", True)
     retriever = ArxivRetriever(config)
     raw = retriever._retrieve_raw_papers()
 
-    expected_len = len([
-        e for e in mock_feedparser.entries
-        if e.get("arxiv_announce_type", "new") in {"new", "cross"}
-    ])
-    assert len(raw) == expected_len
+    # With cross-lists included, the cs.CL-primary entry tagged cs.AI joins
+    # the two primary-category entries; the pure cs.CL entry stays excluded.
+    expected_titles = {"AI Paper One", "Vision Paper Two", "Cross-Listed Paper Four"}
+    assert set(r.title for r in raw) == expected_titles
 
 
-def test_retrieve_raw_papers_debug_mode(config, mock_feedparser, monkeypatch):
+def test_retrieve_raw_papers_debug_mode(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
     monkeypatch.setattr(config.executor, "debug", True)
     monkeypatch.setattr(config.source.arxiv, "include_cross_list", True)
     retriever = ArxivRetriever(config)
@@ -211,7 +226,8 @@ def test_retrieve_raw_papers_debug_mode(config, mock_feedparser, monkeypatch):
     assert len(raw) <= 10
 
 
-def test_retrieve_raw_papers_retries_on_http_failure(config, mock_feedparser, monkeypatch):
+def test_retrieve_raw_papers_retries_on_http_failure(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
     monkeypatch.setattr(arxiv_retriever, "sleep", lambda _: None)
     calls = []
 
@@ -229,6 +245,77 @@ def test_retrieve_raw_papers_retries_on_http_failure(config, mock_feedparser, mo
     monkeypatch.setattr(arxiv_retriever.feedparser, "parse", mock_parse_flaky)
     retriever = ArxivRetriever(config)
     raw = retriever._retrieve_raw_papers()
-    assert len(calls) == 2
+    # One API call failed then succeeded, plus the RSS merge call
+    assert len(calls) == 3
+    assert any("export.arxiv.org" in c for c in calls)
+    assert any("rss.arxiv.org" in c for c in calls)
     assert len(raw) > 0
+
+
+def test_build_search_query():
+    start = datetime(2026, 11, 27, 23, 0, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 11, 28, 23, 0, 0, tzinfo=timezone.utc)
+    query = build_search_query(["cs.AI", "cs.LG"], start, end)
+    assert query == (
+        "(cat:cs.AI OR cat:cs.LG) AND submittedDate:[202611272300 TO 202611282300]"
+    )
+
+
+def test_extract_paper_id():
+    assert _extract_paper_id("oai:arXiv.org:2611.31347") == "2611.31347"
+    assert _extract_paper_id("http://arxiv.org/abs/2611.00001v1") == "2611.00001v1"
+    assert _extract_paper_id("https://arxiv.org/abs/2609.22090") == "2609.22090"
+    assert _extract_paper_id("garbage-id") == "garbage-id"
+
+
+def test_entry_to_arxiv_result_api_style_id():
+    entry = SimpleNamespace(
+        id="http://arxiv.org/abs/2611.00001v1",
+        title="AI Paper One",
+        author="Alice Alpha, Bob Beta",
+        summary="Abstract one.",
+        link="http://arxiv.org/abs/2611.00001v1",
+        tags=[{"term": "cs.AI"}],
+        arxiv_primary_category={"term": "cs.AI"},
+    )
+    result = arxiv_retriever._entry_to_arxiv_result(entry)
+    assert result.entry_id == "http://arxiv.org/abs/2611.00001v1"
+    assert result.pdf_url == "https://arxiv.org/pdf/2611.00001v1"
+    assert result.source_url() == "https://arxiv.org/src/2611.00001v1"
+    assert result.primary_category == "cs.AI"
+    assert [a.name for a in result.authors] == ["Alice Alpha", "Bob Beta"]
+
+
+def test_window_state_roundtrip(config, mock_feedparser, monkeypatch, tmp_path):
+    state_path = _use_state_file(monkeypatch, tmp_path)
+    monkeypatch.setattr("zotero_arxiv_daily.retriever.base.sleep", lambda _: None)
+
+    # Missing state file -> fresh state with the default lookback window
+    retriever = ArxivRetriever(config)
+    state = retriever._read_state()
+    assert state == {}
+    query_start = retriever._query_start(state)
+    now = datetime.now(timezone.utc)
+    assert now - query_start > timedelta(days=6)
+
+    # After marking papers as sent, the next retriever excludes them
+    from zotero_arxiv_daily.protocol import Paper
+
+    retriever.mark_sent([
+        Paper(source="arxiv", title="AI Paper One", authors=[], abstract="",
+              url="https://arxiv.org/abs/2611.00001v1"),
+    ])
+    assert os.path.exists(state_path)
+
+    second = ArxivRetriever(config)
+    raw = second._retrieve_raw_papers()
+    # The sent paper is excluded; the other primary-category entry remains
+    assert set(r.title for r in raw) == {"Vision Paper Two"}
+
+
+def test_mark_sent_empty_papers_persists_state(config, monkeypatch, tmp_path):
+    state_path = _use_state_file(monkeypatch, tmp_path)
+    retriever = ArxivRetriever(config)
+    retriever.mark_sent([])
+    assert os.path.exists(state_path)
 

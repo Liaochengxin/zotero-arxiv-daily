@@ -148,7 +148,7 @@ def test_fetch_zotero_corpus_paper_with_zero_collections(config, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_run_end_to_end(config, monkeypatch):
+def test_run_end_to_end(config, monkeypatch, tmp_path):
     """Full pipeline: Zotero fetch -> filter -> retrieve -> rerank -> TLDR -> email."""
     import smtplib
 
@@ -190,6 +190,12 @@ def test_run_end_to_end(config, monkeypatch):
         registered_retrievers["arxiv"],
         "retrieve_papers",
         lambda self: retrieved,
+    )
+    # Keep mark_sent from writing state files into the repository working tree
+    monkeypatch.setattr(
+        registered_retrievers["arxiv"],
+        "_state_file_path",
+        lambda self: str(tmp_path / "arxiv_window_state.json"),
     )
 
     # 4. Stub SMTP
@@ -245,7 +251,7 @@ def test_run_no_papers_send_empty_false(config, monkeypatch):
     assert len(sent) == 0, "No email should be sent when no papers and send_empty=false"
 
 
-def test_run_no_papers_send_empty_true(config, monkeypatch):
+def test_run_no_papers_send_empty_true(config, monkeypatch, tmp_path):
     """When no papers are found and send_empty=true, empty email is sent."""
     import smtplib
 
@@ -270,6 +276,12 @@ def test_run_no_papers_send_empty_true(config, monkeypatch):
     from zotero_arxiv_daily.retriever.base import registered_retrievers
 
     monkeypatch.setattr(registered_retrievers["arxiv"], "retrieve_papers", lambda self: [])
+    # Keep mark_sent from writing state files into the repository working tree
+    monkeypatch.setattr(
+        registered_retrievers["arxiv"],
+        "_state_file_path",
+        lambda self: str(tmp_path / "arxiv_window_state.json"),
+    )
 
     sent = []
     monkeypatch.setattr(smtplib, "SMTP", make_stub_smtp(sent))

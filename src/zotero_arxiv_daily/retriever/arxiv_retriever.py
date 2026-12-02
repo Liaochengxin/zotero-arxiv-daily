@@ -379,13 +379,19 @@ class ArxivRetriever(BaseRetriever):
         logger.info(
             f"Querying arXiv submissions in [{query_start.isoformat()}, {query_end.isoformat()}]"
         )
-        entries = self._fetch_entries(query)
-        # The export API's submittedDate index lags a few days behind, so the
-        # RSS feed is merged in to keep same-day coverage; its failure is
-        # non-fatal because the API backfill catches anything it missed.
+        # arXiv occasionally blocks GitHub Actions runner IPs (403), so both
+        # sources are best-effort: API is the complete backfill, RSS keeps
+        # same-day coverage. Only when both fail does the run fail.
+        entries = []
+        try:
+            entries = self._fetch_entries(query)
+        except Exception as exc:
+            logger.warning(f"arXiv API backfill failed (continuing with RSS only): {exc}")
         try:
             entries = entries + self._fetch_rss_entries()
         except Exception as exc:
+            if not entries:
+                raise
             logger.warning(f"Failed to fetch arxiv RSS feed (continuing with API results): {exc}")
 
         sent_ids = self._sent_ids(state)

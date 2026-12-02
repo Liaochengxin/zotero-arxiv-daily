@@ -319,3 +319,35 @@ def test_mark_sent_empty_papers_persists_state(config, monkeypatch, tmp_path):
     retriever.mark_sent([])
     assert os.path.exists(state_path)
 
+
+
+def test_api_failure_falls_back_to_rss(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
+    monkeypatch.setattr(arxiv_retriever, "sleep", lambda _: None)
+
+    def mock_parse_api_blocked(url):
+        if "export.arxiv.org" in url:
+            return SimpleNamespace(status=403, entries=[], bozo=False)
+        if "rss.arxiv.org" in url:
+            return mock_feedparser
+        raise AssertionError(f"unexpected url {url}")
+
+    monkeypatch.setattr(arxiv_retriever.feedparser, "parse", mock_parse_api_blocked)
+    retriever = ArxivRetriever(config)
+    raw = retriever._retrieve_raw_papers()
+    assert set(r.title for r in raw) == {"AI Paper One", "Vision Paper Two"}
+
+
+def test_both_sources_failing_raises(config, mock_feedparser, monkeypatch, tmp_path):
+    _use_state_file(monkeypatch, tmp_path)
+    monkeypatch.setattr(arxiv_retriever, "sleep", lambda _: None)
+
+    def mock_parse_all_blocked(url):
+        return SimpleNamespace(status=403, entries=[], bozo=False)
+
+    monkeypatch.setattr(arxiv_retriever.feedparser, "parse", mock_parse_all_blocked)
+    import pytest
+
+    retriever = ArxivRetriever(config)
+    with pytest.raises(Exception):
+        retriever._retrieve_raw_papers()

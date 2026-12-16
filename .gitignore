@@ -16,4 +16,4 @@ logs
 models
 test-compose.yml
 outputs
-config/private.yaml
+config/private.yaml.worktrees/

@@ -154,3 +154,16 @@ def test_affiliations_error_returns_none(llm_params):
     result = paper.generate_affiliations(broken_client, llm_params)
     assert result is None
     assert paper.affiliations is None
+
+
+# ---------------------------------------------------------------------------
+# stars field
+# ---------------------------------------------------------------------------
+
+
+def test_paper_stars_defaults_to_none():
+    from zotero_arxiv_daily.protocol import Paper
+
+    paper = Paper(source="github_search", title="owner/repo", authors=[],
+                  abstract="d", url="https://github.com/owner/repo")
+    assert paper.stars is None

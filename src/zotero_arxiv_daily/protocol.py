@@ -49,6 +49,7 @@ class Paper:
     affiliations: Optional[list[str]] = None
     score: Optional[float] = None
     categories: Optional[list[str]] = None
+    stars: Optional[int] = None
 
     def _generate_tldr_with_llm(self, openai_client:OpenAI,llm_params:dict) -> str:
         lang = llm_params.get('language', 'English')

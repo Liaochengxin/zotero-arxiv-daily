@@ -208,6 +208,29 @@ class GithubSearchRetriever(GithubRetrieverBase):
 class GithubTrendingRetriever(GithubRetrieverBase):
     """Repos on the github.com/trending daily page for configured languages."""
 
+    def _retrieve_raw_papers(self) -> list[dict]:
+        repos: list[dict] = []
+        seen: set[str] = set()
+        for language in self.retriever_config.trending_languages:
+            base = f"https://github.com/trending/{language}" if language else "https://github.com/trending"
+            try:
+                resp = requests.get(
+                    base,
+                    params={"since": "daily"},
+                    headers={"User-Agent": "zotero-arxiv-daily"},
+                    timeout=60,
+                )
+                resp.raise_for_status()
+            except Exception as exc:
+                logger.warning(f"Failed to fetch GitHub trending ({language or 'all'}): {exc}; skipping")
+                continue
+            for name in parse_trending_html(resp.text):
+                if name in seen or self._seen(name):
+                    continue
+                seen.add(name)
+                repos.append({"full_name": name})
+        return repos
+
     def convert_to_paper(self, raw_paper: dict) -> Paper:
         repo = self._get_json(f"{GITHUB_API}/repos/{raw_paper['full_name']}")
         return self._convert_repo(repo)

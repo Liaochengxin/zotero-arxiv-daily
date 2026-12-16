@@ -219,3 +219,44 @@ def test_search_retriever_continues_after_query_failure(monkeypatch, github_conf
     retriever = GithubSearchRetriever(github_config)
     raw = retriever._retrieve_raw_papers()
     assert [r["full_name"] for r in raw] == ["b/fine"]
+
+
+def test_trending_retriever_scrapes_and_resolves_metadata(monkeypatch, github_config, tmp_path):
+    import zotero_arxiv_daily.retriever.github_retriever as gh_mod
+    from zotero_arxiv_daily.retriever.github_retriever import GithubTrendingRetriever
+
+    monkeypatch.chdir(tmp_path)
+    page = (FIXTURE_DIR / "github_trending_example.html").read_text()
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.startswith("https://github.com/trending"):
+            return FakeResponse(status_code=200, text=page)
+        return FakeResponse(json_data={
+            "full_name": "owner1/repo-one", "stargazers_count": 100,
+            "description": "desc", "html_url": "https://github.com/owner1/repo-one",
+            "topics": ["science"],
+        })
+
+    monkeypatch.setattr(gh_mod.requests, "get", fake_get)
+    monkeypatch.setattr(gh_mod, "fetch_readme", lambda name, headers: None)
+    retriever = GithubTrendingRetriever(github_config)
+    raw = retriever._retrieve_raw_papers()
+    assert raw == [{"full_name": "owner1/repo-one"}, {"full_name": "owner2/repo.two"}]
+    paper = retriever.convert_to_paper(raw[0])
+    assert paper.source == "github_trending"
+    assert paper.title == "owner1/repo-one"
+    assert paper.stars == 100
+
+
+def test_trending_retriever_degrades_on_scrape_failure(monkeypatch, github_config, tmp_path):
+    import zotero_arxiv_daily.retriever.github_retriever as gh_mod
+    from zotero_arxiv_daily.retriever.github_retriever import GithubTrendingRetriever
+
+    monkeypatch.chdir(tmp_path)
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        raise RuntimeError("blocked")
+
+    monkeypatch.setattr(gh_mod.requests, "get", fake_get)
+    retriever = GithubTrendingRetriever(github_config)
+    assert retriever._retrieve_raw_papers() == []

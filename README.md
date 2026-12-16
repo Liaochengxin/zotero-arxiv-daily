@@ -69,6 +69,7 @@ git push origin main
   - biorxiv
   - medrxiv
   - chemrxiv
+- New GitHub repositories recommended alongside papers, ranked against your Zotero library and your starred repos.
 
 ## 📷 Screenshot
 ![screenshot](./assets/screenshot.png)
@@ -92,6 +93,7 @@ Below are all the secrets you need to set. They are invisible to anyone includin
 | RECEIVER | The e-mail address that receives the paper list. | abc@outlook.com |
 | OPENAI_API_KEY | API Key when using the API to access LLMs. You can get FREE API for using advanced open source LLMs in [SiliconFlow](https://cloud.siliconflow.cn/i/b3XhBRAm). | sk-xxx |
 | OPENAI_API_BASE | API URL when using the API to access LLMs. | https://api.siliconflow.cn/v1 |
+| GH_PAT | A GitHub personal access token (classic, `read:user` scope) for the `github` sources: repo search, trending metadata and your starred repos. Only needed if you enable the `github` sources. | ghp_xxx |
 
 Then you should also set a public variable `CUSTOM_CONFIG` for your custom configuration.
 ![vars](./assets/repo_var.png)
@@ -197,6 +199,27 @@ That's all! Now you can test the workflow by manually triggering it:
 Then check the log and the receiver email after it finishes.
 
 By default, the main workflow runs on 22:00 UTC everyday. You can change this time by editting the workflow config `.github/workflows/main.yml`.
+
+### GitHub Repository Recommendations
+
+Besides papers, this fork can recommend new GitHub repositories in two feeds, both ranked against your Zotero library plus the repositories you starred on GitHub:
+
+- An on-profile feed of newly created repositories matching your interests, controlled by `source.github.search_queries` (GitHub search qualifiers, e.g. `["topic:high-energy-physics"]`).
+- A discovery feed of repositories trending today in your languages, controlled by `source.github.trending_languages` (e.g. `["python"]`).
+
+To enable them, set the `GH_PAT` secret to a classic GitHub personal access token with the `read:user` scope (it is picked up from the environment automatically), and add the sources and the feed options to your custom config:
+
+```yaml
+source:
+  github:
+    search_queries: ["topic:high-energy-physics"]
+    trending_languages: ["python"]
+
+executor:
+  source: ['arxiv', 'github_search', 'github_trending']
+```
+
+Other options (e.g. `min_score`, `max_repo_num`) are documented as comments in `config/base.yaml`. If `GH_PAT` is not set, the `github` sources are skipped with a warning in the workflow log, and the paper recommendation is not affected.
 
 ### Local Running
 Supported by [uv](https://github.com/astral-sh/uv), this workflow can easily run on your local device if uv is installed:

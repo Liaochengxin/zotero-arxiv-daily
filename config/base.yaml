@@ -17,7 +17,7 @@ source:
     include_new_versions: false # Whether to include revised versions (v2, v3, ...) of previously posted chemrxiv preprints in addition to new first postings. chemrxiv has no category filter: all new preprints (a few dozen per day) are retrieved via Crossref and left to the reranker. Example: true
   github:
     enabled: true # Whether to enable GitHub repository recommendations. Requires token.
-    token: null # A GitHub personal access token (classic, read:user scope) for repo search, trending metadata and your starred repos. Injected in Actions as ${oc.env:GH_PAT,null}. Example: ghp_xxx
+    token: ${oc.env:GH_PAT,null} # A GitHub personal access token (classic, read:user scope). Set as the GH_PAT Actions secret.
     search_queries: [] # GitHub search qualifiers for new repos, combined with created:>{date}. Example: ["topic:high-energy-physics", "topic:machine-learning language:python"]
     search_min_stars: 5 # Minimum stars for search-mode repos. Example: 10
     search_created_since_days: 7 # Search window: repos created within the last N days. Example: 3

@@ -148,14 +148,21 @@ class Executor:
         page = 1
         max_pages = 100  # ~10k stars; guards against a misbehaving endpoint
         while page <= max_pages:
-            resp = requests.get(
-                f"{GITHUB_API}/user/starred",
-                params={"per_page": 100, "page": page},
-                headers=headers,
-                timeout=60,
-            )
-            resp.raise_for_status()
-            batch = resp.json()
+            try:
+                resp = requests.get(
+                    f"{GITHUB_API}/user/starred",
+                    params={"per_page": 100, "page": page},
+                    headers=headers,
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                batch = resp.json()
+            except Exception as exc:
+                # Stars fetch failure must never abort the run: keep whatever
+                # pages were collected so far (a partial corpus beats no
+                # corpus); a first-page failure leaves stars empty -> [].
+                logger.warning(f"GitHub stars fetch failed at page {page}: {exc}; using {len(stars)} stars collected so far")
+                break
             if not batch:
                 break
             stars.extend(batch)
@@ -254,27 +261,32 @@ class Executor:
                 p.generate_affiliations(self.openai_client, self.config.llm)
         github_sections = {"github_search": gh_picked, "github_trending": gh_trending}
         if github_sources and self._github_enabled():
-            stars_corpus = self.fetch_stars_corpus()
-            for source in github_sources:
-                candidates = self.retrievers[source].retrieve_papers()
-                if len(candidates) == 0:
-                    logger.info(f"No {source} repos found")
-                    continue
-                corpora = [corpus]
-                if len(stars_corpus) > 0:
-                    corpora.append(stars_corpus)
-                ranked = max_pool_rerank(
-                    candidates,
-                    corpora,
-                    self.reranker,
-                    min_score=self.config.source.github.get("min_score", 1.0),
-                )
-                ranked = ranked[: self.config.source.github.get("max_repo_num", 10)]
-                logger.info(f"Generating TLDRs for {len(ranked)} {source} repos...")
-                for p in ranked:
-                    p.generate_tldr(self.openai_client, self.config.llm)
-                github_sections[source].extend(ranked)
-                all_papers.extend(ranked)
+            try:
+                stars_corpus = self.fetch_stars_corpus()
+                for source in github_sources:
+                    candidates = self.retrievers[source].retrieve_papers()
+                    if len(candidates) == 0:
+                        logger.info(f"No {source} repos found")
+                        continue
+                    corpora = [corpus]
+                    if len(stars_corpus) > 0:
+                        corpora.append(stars_corpus)
+                    ranked = max_pool_rerank(
+                        candidates,
+                        corpora,
+                        self.reranker,
+                        min_score=self.config.source.github.get("min_score", 1.0),
+                    )
+                    ranked = ranked[: self.config.source.github.get("max_repo_num", 10)]
+                    logger.info(f"Generating TLDRs for {len(ranked)} {source} repos...")
+                    for p in ranked:
+                        p.generate_tldr(self.openai_client, self.config.llm)
+                    github_sections[source].extend(ranked)
+                    all_papers.extend(ranked)
+            except Exception as exc:
+                # Any GitHub-mode failure (expired PAT, rate limit, ...) must
+                # never affect the papers section: degrade to papers-only.
+                logger.warning(f"GitHub recommendation flow failed: {exc}; continuing papers-only")
         elif github_sources:
             logger.info("GitHub sources configured but disabled (no token or enabled=false); skipping")
         if len(reranked_papers) == 0 and not gh_picked and not gh_trending:

@@ -596,3 +596,76 @@ def test_run_routes_trending_repos_to_trending_section(config, monkeypatch, tmp_
     # by "picked for you" (the only other section) not being in the email.
     assert html.count(">t/rend</a>") == 1
     assert [p.title for p in stub.sent] == ["t/rend"]
+
+
+# ---------------------------------------------------------------------------
+# GitHub failure degradation — stars fetch and run()-level errors never abort
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_stars_corpus_first_page_failure_returns_empty(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+
+    def failing_get(url, params=None, headers=None, timeout=None):
+        raise RuntimeError("HTTP 401")
+
+    monkeypatch.setattr(exec_mod.requests, "get", failing_get)
+    assert executor.fetch_stars_corpus() == []
+
+
+def test_fetch_stars_corpus_keeps_partial_pages_on_failure(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/user/starred"):
+            if params["page"] == 1:
+                return FakeResponse(json_data=[
+                    _fake_star("a/one", "2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z")
+                ])
+            raise RuntimeError("rate limited")
+        return FakeResponse(json_data={
+            "content": __import__("base64").b64encode(b"readme text").decode()
+        })
+
+    monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    monkeypatch.setattr(exec_mod, "sleep", lambda _: None)
+    corpus = executor.fetch_stars_corpus()
+    assert len(corpus) == 1  # page 1 kept despite page 2 failing
+    assert corpus[0].title == "a/one"
+    # Cache write still happens for whatever was fetched
+    cache_file = tmp_path / ".github" / "state" / "github_stars_cache.json"
+    assert "a/one" in json.loads(cache_file.read_text())
+
+
+def test_run_continues_papers_when_github_flow_raises(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus",
+                        lambda self: [_corpus_paper("zotero source")])
+    monkeypatch.setattr(exec_mod.Executor, "filter_corpus", lambda self, c: c)
+
+    def failing_stars(self):
+        raise RuntimeError("GitHub API down")
+
+    monkeypatch.setattr(exec_mod.Executor, "fetch_stars_corpus", failing_stars)
+
+    paper = Paper(source="arxiv", title="real paper", authors=[], abstract="a", url="u")
+    paper_stub = StubGithubRetriever([paper])
+    gh_stub = StubGithubRetriever([_paper("a/one")])
+    executor.retrievers = {"arxiv": paper_stub, "github_search": gh_stub}
+    executor.reranker = ScriptedReranker([np.array([[0.9]])])
+
+    monkeypatch.setattr(Paper, "generate_tldr", lambda self, client, params: "tldr")
+    monkeypatch.setattr(Paper, "generate_affiliations", lambda self, client, params: None)
+    sent_html = {}
+    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: sent_html.update(html=html))
+
+    executor.run()  # must not raise
+
+    assert "real paper" in sent_html["html"]  # papers email went out
+    assert "GitHub &middot; picked for you" not in sent_html["html"]

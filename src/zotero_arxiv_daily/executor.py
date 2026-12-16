@@ -47,6 +47,9 @@ def max_pool_rerank(
     """
     if len(candidates) == 0:
         return []
+    # Initialized to -inf: if every corpus is empty, scores stay -inf and
+    # min_score will drop all candidates.
+    # titles are assumed unique among candidates (owner/name for repos)
     best_scores = {p.title: float("-inf") for p in candidates}
     for corpus in corpora:
         if len(corpus) == 0:
@@ -225,8 +228,11 @@ class Executor:
         if len(corpus) == 0:
             logger.error(f"No zotero papers found. Please check your zotero settings:\n{self.config.zotero}")
             return
+        paper_sources = [s for s in self.retrievers if not s.startswith("github")]
+        github_sources = [s for s in self.retrievers if s.startswith("github")]
         all_papers = []
-        for source, retriever in self.retrievers.items():
+        for source in paper_sources:
+            retriever = self.retrievers[source]
             logger.info(f"Retrieving {source} papers...")
             papers = retriever.retrieve_papers()
             if len(papers) == 0:
@@ -234,8 +240,10 @@ class Executor:
                 continue
             logger.info(f"Retrieved {len(papers)} {source} papers")
             all_papers.extend(papers)
-        logger.info(f"Total {len(all_papers)} papers retrieved from all sources")
+        logger.info(f"Total {len(all_papers)} papers retrieved from paper sources")
         reranked_papers = []
+        gh_picked: list[Paper] = []
+        gh_trending: list[Paper] = []
         if len(all_papers) > 0:
             logger.info("Reranking papers...")
             reranked_papers = self.reranker.rerank(all_papers, corpus)
@@ -244,11 +252,37 @@ class Executor:
             for p in tqdm(reranked_papers):
                 p.generate_tldr(self.openai_client, self.config.llm)
                 p.generate_affiliations(self.openai_client, self.config.llm)
-        elif not self.config.executor.send_empty:
-            logger.info("No new papers found. No email will be sent.")
-            return
+        github_sections = {"github_search": gh_picked, "github_trending": gh_trending}
+        if github_sources and self._github_enabled():
+            stars_corpus = self.fetch_stars_corpus()
+            for source in github_sources:
+                candidates = self.retrievers[source].retrieve_papers()
+                if len(candidates) == 0:
+                    logger.info(f"No {source} repos found")
+                    continue
+                corpora = [corpus]
+                if len(stars_corpus) > 0:
+                    corpora.append(stars_corpus)
+                ranked = max_pool_rerank(
+                    candidates,
+                    corpora,
+                    self.reranker,
+                    min_score=self.config.source.github.get("min_score", 1.0),
+                )
+                ranked = ranked[: self.config.source.github.get("max_repo_num", 10)]
+                logger.info(f"Generating TLDRs for {len(ranked)} {source} repos...")
+                for p in ranked:
+                    p.generate_tldr(self.openai_client, self.config.llm)
+                github_sections[source].extend(ranked)
+                all_papers.extend(ranked)
+        elif github_sources:
+            logger.info("GitHub sources configured but disabled (no token or enabled=false); skipping")
+        if len(reranked_papers) == 0 and not gh_picked and not gh_trending:
+            if not self.config.executor.send_empty:
+                logger.info("No new papers or repos found. No email will be sent.")
+                return
         logger.info("Sending email...")
-        email_content = render_email(reranked_papers)
+        email_content = render_email(reranked_papers, gh_picked=gh_picked, gh_trending=gh_trending)
         send_email(self.config, email_content)
         # Record retrieved papers as sent only after the email is out, so a
         # failed run re-retrieves the same papers next time instead of skipping them.

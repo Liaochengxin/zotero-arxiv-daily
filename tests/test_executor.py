@@ -488,3 +488,69 @@ def test_max_pool_rerank_min_score_filter():
 def test_max_pool_rerank_empty_candidates():
     reranker = ScriptedReranker([])
     assert max_pool_rerank([], [[_corpus_paper("x")]], reranker) == []
+
+
+# ---------------------------------------------------------------------------
+# Executor.run() — GitHub search/trending flow
+# ---------------------------------------------------------------------------
+
+
+class StubGithubRetriever:
+    def __init__(self, papers):
+        self._papers = papers
+        self.name = "github_search"
+        self.sent = []
+
+    def retrieve_papers(self):
+        return list(self._papers)
+
+    def mark_sent(self, papers):
+        self.sent.extend(papers)
+
+
+def test_run_delivers_github_sections_and_marks_sent(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus",
+                        lambda self: [_corpus_paper("zotero source")])
+    monkeypatch.setattr(exec_mod.Executor, "filter_corpus", lambda self, c: c)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_stars_corpus",
+                        lambda self: [_corpus_paper("starred source")])
+
+    repo = Paper(source="github_search", title="a/one", authors=[], abstract="repo desc",
+                 url="https://github.com/a/one", stars=10)
+    stub = StubGithubRetriever([repo])
+    executor.retrievers = {"github_search": stub}
+    executor.reranker = ScriptedReranker([np.array([[0.9]]), np.array([[0.9]])])
+
+    tldrs = []
+    monkeypatch.setattr(Paper, "generate_tldr",
+                        lambda self, client, params: tldrs.append(self.title) or "tldr")
+    sent_html = {}
+    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: sent_html.update(html=html))
+
+    executor.run()
+
+    assert "GitHub &middot; picked for you" in sent_html["html"]
+    assert repo.score == pytest.approx(9.0)  # max over two single-item corpora: 10 * 0.9
+    assert tldrs == ["a/one"]
+    assert [p.title for p in stub.sent] == ["a/one"]
+
+
+def test_run_skips_github_when_disabled(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path, enabled=False, token=None)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus", lambda self: [])
+    monkeypatch.setattr(exec_mod.Executor, "filter_corpus", lambda self, c: c)
+
+    stub = StubGithubRetriever([])
+    executor.retrievers = {"github_search": stub}
+    star_calls = []
+    monkeypatch.setattr(exec_mod.Executor, "fetch_stars_corpus",
+                        lambda self: star_calls.append(1) or [])
+    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: None)
+
+    executor.run()  # no corpus → early return before github flow
+    assert star_calls == []

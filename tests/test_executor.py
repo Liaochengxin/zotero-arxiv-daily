@@ -2,11 +2,13 @@
 
 from datetime import datetime
 
+import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from zotero_arxiv_daily.executor import Executor, normalize_path_patterns
-from zotero_arxiv_daily.protocol import CorpusPaper
+from zotero_arxiv_daily.executor import Executor, max_pool_rerank, normalize_path_patterns
+from zotero_arxiv_daily.protocol import CorpusPaper, Paper
+from zotero_arxiv_daily.reranker.base import BaseReranker
 
 
 # ---------------------------------------------------------------------------
@@ -427,3 +429,62 @@ def test_fetch_stars_corpus_transient_readme_failure_not_cached(config, monkeypa
     # Next run re-attempts the fetch because nothing was cached
     executor.fetch_stars_corpus()
     assert len(readme_attempts) == 2
+
+
+# ---------------------------------------------------------------------------
+# max_pool_rerank
+# ---------------------------------------------------------------------------
+
+
+class ScriptedReranker(BaseReranker):
+    """Returns a fixed similarity matrix per corpus, in call order."""
+
+    def __init__(self, matrices):
+        self.matrices = list(matrices)
+
+    def get_similarity_score(self, s1, s2):
+        return self.matrices.pop(0)
+
+
+def _paper(title):
+    return Paper(source="github_search", title=title, authors=[], abstract="a", url="")
+
+
+def _corpus_paper(title):
+    return CorpusPaper(title=title, abstract="c", added_date=datetime(2026, 1, 1), paths=["p"])
+
+
+def test_max_pool_rerank_takes_best_score_per_candidate():
+    # Single-item corpora: time-decay weight is exactly [1.0], so score = 10 * sim.
+    # Corpus 1 favors b/one; corpus 2 favors a/two.
+    r1 = np.array([[0.9], [0.1]])  # candidates x corpus1
+    r2 = np.array([[0.2], [0.95]])  # candidates x corpus2
+    reranker = ScriptedReranker([r1, r2])
+    candidates = [_paper("b/one"), _paper("a/two")]
+    corpora = [[_corpus_paper("x")], [_corpus_paper("z")]]
+    ranked = max_pool_rerank(candidates, corpora, reranker)
+    scores = {p.title: p.score for p in ranked}
+    assert scores["b/one"] == pytest.approx(9.0)  # max(9.0, 2.0)
+    assert scores["a/two"] == pytest.approx(9.5)  # max(1.0, 9.5)
+    assert ranked[0].title == "a/two"
+
+
+def test_max_pool_rerank_skips_empty_corpus():
+    r1 = np.array([[0.5, 0.5], [0.5, 0.5]])
+    reranker = ScriptedReranker([r1])
+    candidates = [_paper("b/one"), _paper("a/two")]
+    ranked = max_pool_rerank(candidates, [[], [_corpus_paper("x"), _corpus_paper("y")]], reranker)
+    assert len(ranked) == 2
+
+
+def test_max_pool_rerank_min_score_filter():
+    r1 = np.array([[0.01, 0.01], [0.9, 0.9]])
+    reranker = ScriptedReranker([r1])
+    candidates = [_paper("weak"), _paper("strong")]
+    ranked = max_pool_rerank(candidates, [[_corpus_paper("x"), _corpus_paper("y")]], reranker, min_score=4.0)
+    assert [p.title for p in ranked] == ["strong"]
+
+
+def test_max_pool_rerank_empty_candidates():
+    reranker = ScriptedReranker([])
+    assert max_pool_rerank([], [[_corpus_paper("x")]], reranker) == []

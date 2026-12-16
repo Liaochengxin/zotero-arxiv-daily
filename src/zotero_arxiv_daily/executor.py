@@ -4,7 +4,7 @@ from omegaconf import DictConfig, ListConfig
 from .utils import glob_match
 from .retriever import get_retriever_cls
 from .retriever.github_retriever import compose_repo_abstract, fetch_readme, GITHUB_API
-from .protocol import CorpusPaper
+from .protocol import CorpusPaper, Paper
 import json
 import os
 import random
@@ -32,6 +32,34 @@ def normalize_path_patterns(patterns: list[str] | ListConfig | None, config_key:
         raise TypeError(f"config.zotero.{config_key} must contain only glob pattern strings.")
 
     return list(patterns)
+
+
+def max_pool_rerank(
+    candidates: list[Paper],
+    corpora: list[list[CorpusPaper]],
+    reranker,
+    min_score: float | None = None,
+) -> list[Paper]:
+    """Score candidates against each corpus independently, keep the best score.
+
+    BaseReranker.rerank is a time-decay weighted mean over a single corpus;
+    merging corpora would dilute single-interest hits, so we max-pool instead.
+    """
+    if len(candidates) == 0:
+        return []
+    best_scores = {p.title: float("-inf") for p in candidates}
+    for corpus in corpora:
+        if len(corpus) == 0:
+            continue
+        reranker.rerank(candidates, corpus)  # sets p.score in place
+        for p in candidates:
+            best_scores[p.title] = max(best_scores[p.title], p.score)
+    for p in candidates:
+        p.score = best_scores[p.title]
+    ranked = sorted(candidates, key=lambda x: x.score, reverse=True)
+    if min_score is not None:
+        ranked = [p for p in ranked if p.score >= min_score]
+    return ranked
 
 
 class Executor:

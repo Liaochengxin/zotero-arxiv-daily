@@ -542,15 +542,57 @@ def test_run_skips_github_when_disabled(config, monkeypatch, tmp_path):
     import zotero_arxiv_daily.executor as exec_mod
 
     executor = make_executor(config, monkeypatch, tmp_path, enabled=False, token=None)
-    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus", lambda self: [])
+    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus",
+                        lambda self: [_corpus_paper("zotero source")])
     monkeypatch.setattr(exec_mod.Executor, "filter_corpus", lambda self, c: c)
 
-    stub = StubGithubRetriever([])
+    stub = StubGithubRetriever([_paper("a/one")])
     executor.retrievers = {"github_search": stub}
+    executor.reranker = ScriptedReranker([np.array([[0.5]])])
     star_calls = []
     monkeypatch.setattr(exec_mod.Executor, "fetch_stars_corpus",
                         lambda self: star_calls.append(1) or [])
-    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: None)
+    retrieve_calls = []
+    monkeypatch.setattr(stub, "retrieve_papers",
+                        lambda: retrieve_calls.append(1) or list(stub._papers))
+    monkeypatch.setattr(Paper, "generate_tldr", lambda self, client, params: "tldr")
+    monkeypatch.setattr(Paper, "generate_affiliations", lambda self, client, params: None)
+    emails = []
+    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: emails.append(html))
 
-    executor.run()  # no corpus → early return before github flow
+    executor.run()  # non-empty corpus, but GitHub disabled → no stars fetch, no repos
     assert star_calls == []
+    assert retrieve_calls == []
+    assert emails == []  # zero papers + zero repos + send_empty=false → no email
+
+
+def test_run_routes_trending_repos_to_trending_section(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_zotero_corpus",
+                        lambda self: [_corpus_paper("zotero source")])
+    monkeypatch.setattr(exec_mod.Executor, "filter_corpus", lambda self, c: c)
+    monkeypatch.setattr(exec_mod.Executor, "fetch_stars_corpus", lambda self: [])
+
+    repo = Paper(source="github_trending", title="t/rend", authors=[], abstract="repo desc",
+                 url="https://github.com/t/rend", stars=42)
+    stub = StubGithubRetriever([repo])
+    stub.name = "github_trending"
+    executor.retrievers = {"github_trending": stub}
+    executor.reranker = ScriptedReranker([np.array([[0.9]])])
+
+    monkeypatch.setattr(Paper, "generate_tldr", lambda self, client, params: "tldr")
+    sent_html = {}
+    monkeypatch.setattr(exec_mod, "send_email", lambda cfg, html: sent_html.update(html=html))
+
+    executor.run()
+
+    html = sent_html["html"]
+    assert "GitHub &middot; trending today" in html
+    assert "GitHub &middot; picked for you" not in html
+    # Rendered exactly once as a repo link (anchor text); the raw title also
+    # appears inside the href URL. Absence from the papers section is implied
+    # by "picked for you" (the only other section) not being in the email.
+    assert html.count(">t/rend</a>") == 1
+    assert [p.title for p in stub.sent] == ["t/rend"]

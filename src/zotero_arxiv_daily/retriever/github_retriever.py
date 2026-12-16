@@ -167,6 +167,39 @@ class GithubRetrieverBase(BaseRetriever):
 class GithubSearchRetriever(GithubRetrieverBase):
     """New repos matching configured search qualifiers, ranked by stars."""
 
+    def _retrieve_raw_papers(self) -> list[dict]:
+        since = (
+            datetime.now(timezone.utc)
+            - timedelta(days=self.retriever_config.search_created_since_days)
+        ).date().isoformat()
+        min_stars = self.retriever_config.search_min_stars
+        repos: list[dict] = []
+        seen: set[str] = set()
+        for query in self.retriever_config.search_queries:
+            try:
+                result = self._get_json(
+                    f"{GITHUB_API}/search/repositories",
+                    params={
+                        "q": f"created:>{since} {query}",
+                        "sort": "stars",
+                        "order": "desc",
+                        "per_page": 30,
+                    },
+                )
+            except Exception:
+                continue  # degradation: one failed query must not kill the run
+            for repo in result.get("items", []):
+                name = repo.get("full_name")
+                if not name or name in seen:
+                    continue
+                if repo.get("stargazers_count", 0) < min_stars:
+                    continue
+                if self._seen(name):
+                    continue
+                seen.add(name)
+                repos.append(repo)
+        return repos
+
     def convert_to_paper(self, raw_paper: dict) -> Paper:
         return self._convert_repo(raw_paper)
 

@@ -145,3 +145,77 @@ def test_sent_state_shared_between_modes(tmp_path, monkeypatch, github_config):
                   abstract="d", url="https://github.com/owner/repo")
     search.mark_sent([paper])
     assert trending._seen("owner/repo") is True
+
+
+def test_search_retriever_queries_and_filters(monkeypatch, github_config, tmp_path):
+    import zotero_arxiv_daily.retriever.github_retriever as gh_mod
+    from zotero_arxiv_daily.retriever.github_retriever import GithubSearchRetriever
+
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append((url, params))
+        return FakeResponse(json_data={"items": [
+            {"full_name": "a/one", "stargazers_count": 10, "description": "one",
+             "html_url": "https://github.com/a/one", "topics": ["ml"]},
+            {"full_name": "a/two", "stargazers_count": 2, "description": "low stars",
+             "html_url": "https://github.com/a/two", "topics": []},
+            {"full_name": "a/one", "stargazers_count": 10, "description": "dup",
+             "html_url": "https://github.com/a/one", "topics": []},
+        ]})
+
+    monkeypatch.setattr(gh_mod.requests, "get", fake_get)
+    monkeypatch.setattr(gh_mod, "fetch_readme", lambda name, headers: None)
+    retriever = GithubSearchRetriever(github_config)
+    raw = retriever._retrieve_raw_papers()
+    assert [r["full_name"] for r in raw] == ["a/one"]
+    url, params = calls[0]
+    assert url == "https://api.github.com/search/repositories"
+    assert "created:>" in params["q"] and "topic:python" in params["q"]
+    assert params["sort"] == "stars"
+
+    papers = [retriever.convert_to_paper(r) for r in raw]
+    assert papers[0].source == "github_search"
+    assert papers[0].title == "a/one"
+    assert papers[0].abstract == "one"
+    assert papers[0].stars == 10
+    assert papers[0].categories == ["ml"]
+
+
+def test_search_retriever_skips_seen_repos(monkeypatch, github_config, tmp_path):
+    import zotero_arxiv_daily.retriever.github_retriever as gh_mod
+    from zotero_arxiv_daily.protocol import Paper
+    from zotero_arxiv_daily.retriever.github_retriever import GithubSearchRetriever
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(gh_mod.requests, "get", lambda url, params=None, headers=None, timeout=None:
+                        FakeResponse(json_data={"items": [
+                            {"full_name": "old/repo", "stargazers_count": 9,
+                             "description": "", "html_url": "", "topics": []}]}))
+    retriever = GithubSearchRetriever(github_config)
+    retriever.mark_sent([Paper(source="github_search", title="old/repo", authors=[],
+                               abstract="", url="")])
+    assert retriever._retrieve_raw_papers() == []
+
+
+def test_search_retriever_continues_after_query_failure(monkeypatch, github_config, tmp_path):
+    import zotero_arxiv_daily.retriever.github_retriever as gh_mod
+    from zotero_arxiv_daily.retriever.github_retriever import GithubSearchRetriever
+
+    github_config.source.github.search_queries = ["topic:ok", "topic:boom"]
+    monkeypatch.chdir(tmp_path)
+    # _get_json retries with 10s sleeps; neutralize them to keep the test fast.
+    monkeypatch.setattr(gh_mod.time, "sleep", lambda s: None)
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if "topic:boom" in params["q"]:
+            raise RuntimeError("rate limited")
+        return FakeResponse(json_data={"items": [
+            {"full_name": "b/fine", "stargazers_count": 9,
+             "description": "", "html_url": "", "topics": []}]})
+
+    monkeypatch.setattr(gh_mod.requests, "get", fake_get)
+    retriever = GithubSearchRetriever(github_config)
+    raw = retriever._retrieve_raw_papers()
+    assert [r["full_name"] for r in raw] == ["b/fine"]

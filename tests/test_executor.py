@@ -293,3 +293,99 @@ def test_run_no_papers_send_empty_true(config, monkeypatch, tmp_path):
     assert len(sent) == 1, "Email should be sent even with no papers when send_empty=true"
     _, _, body = sent[0]
     assert "text/html" in body
+
+
+# ---------------------------------------------------------------------------
+# fetch_stars_corpus — GitHub stars as a second interest corpus
+# ---------------------------------------------------------------------------
+
+
+import copy
+
+
+class FakeResponse:
+    def __init__(self, json_data=None, status_code=200):
+        self._json = json_data
+        self.status_code = status_code
+
+    def json(self):
+        return self._json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def make_executor(config, monkeypatch, tmp_path, **github_overrides):
+    """Build an Executor with a github-enabled config, cwd in tmp_path."""
+    from tests.retriever.test_github_retriever import make_github_config
+
+    monkeypatch.chdir(tmp_path)
+    cfg = make_github_config(copy.deepcopy(config), **github_overrides)
+    cfg.executor.source = ["arxiv"]
+    return Executor(cfg)
+
+
+def _fake_star(full_name, starred_at, pushed_at, description="desc"):
+    return {
+        "starred_at": starred_at,
+        "repo": {"full_name": full_name, "description": description, "pushed_at": pushed_at},
+    }
+
+
+def test_fetch_stars_corpus_builds_and_caches(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    pages = {
+        1: [_fake_star("a/one", "2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z"),
+            _fake_star("a/two", "2026-11-20T00:00:00Z", "2026-12-09T00:00:00Z")],
+        2: [],
+    }
+    readme_calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/user/starred"):
+            return FakeResponse(json_data=pages[params["page"]])
+        readme_calls.append(url)
+        return FakeResponse(json_data={"content": __import__("base64").b64encode(b"readme text").decode()})
+
+    monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    corpus = executor.fetch_stars_corpus()
+    assert len(corpus) == 2
+    assert corpus[0].title == "a/one"
+    assert corpus[0].abstract == "desc\n\nreadme text"
+    assert corpus[0].paths == ["github-stars"]
+    assert len(readme_calls) == 2
+
+    # Second run: cache hit, no README fetches
+    corpus2 = executor.fetch_stars_corpus()
+    assert len(readme_calls) == 2
+    assert corpus2[0].abstract == corpus[0].abstract
+
+
+def test_fetch_stars_corpus_reembeds_pushed_repo(config, monkeypatch, tmp_path):
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    star_v1 = _fake_star("a/one", "2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z")
+    star_v2 = _fake_star("a/one", "2026-12-01T00:00:00Z", "2026-12-15T00:00:00Z")
+    pages = {1: [star_v1], 2: []}
+    readme_calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/user/starred"):
+            return FakeResponse(json_data=pages[params["page"]])
+        readme_calls.append(url)
+        return FakeResponse(json_data={"content": __import__("base64").b64encode(b"r").decode()})
+
+    monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    executor.fetch_stars_corpus()
+    pages[1] = [star_v2]
+    executor.fetch_stars_corpus()
+    assert len(readme_calls) == 2  # re-fetched because pushed_at changed
+
+
+def test_fetch_stars_corpus_disabled_without_token(config, monkeypatch, tmp_path):
+    executor = make_executor(config, monkeypatch, tmp_path, token=None)
+    assert executor.fetch_stars_corpus() == []

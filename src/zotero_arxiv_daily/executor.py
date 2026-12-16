@@ -3,8 +3,12 @@ from pyzotero import zotero
 from omegaconf import DictConfig, ListConfig
 from .utils import glob_match
 from .retriever import get_retriever_cls
+from .retriever.github_retriever import compose_repo_abstract, fetch_readme, GITHUB_API
 from .protocol import CorpusPaper
+import json
+import os
 import random
+import requests
 from datetime import datetime
 from .reranker import get_reranker_cls
 from .construct_email import render_email
@@ -62,6 +66,96 @@ class Executor:
             paths=c['paths']
         ) for c in corpus]
     
+    def _github_config(self):
+        return getattr(self.config.source, "github", None)
+
+    def _github_enabled(self) -> bool:
+        gh = self._github_config()
+        if gh is None or not gh.get("enabled", True):
+            return False
+        if not gh.get("token", None):
+            logger.warning("source.github.token is empty; GitHub recommendations disabled")
+            return False
+        return True
+
+    def _read_json_state(self, path: str) -> dict:
+        if os.path.exists(path):
+            try:
+                with open(path) as file:
+                    state = json.load(file)
+                if isinstance(state, dict):
+                    return state
+            except Exception as exc:
+                logger.warning(f"Invalid state file {path}: {exc}")
+        return {}
+
+    def _write_json_state(self, path: str, state: dict) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as file:
+            json.dump(state, file)
+
+    def _stars_cache_path(self) -> str:
+        return os.path.join(".github", "state", "github_stars_cache.json")
+
+    def fetch_stars_corpus(self) -> list[CorpusPaper]:
+        """Fetch the user's starred repos as a second interest corpus.
+
+        README text is cached in a JSON state file keyed by full_name and the
+        repo's last-push date, so unchanged stars are not re-fetched daily.
+        Embeddings themselves follow the normal per-run reranker path.
+        """
+        gh = self._github_config()
+        if not self._github_enabled():
+            return []
+        headers = {
+            "Accept": "application/vnd.github.star+json",
+            "Authorization": f"Bearer {gh.token}",
+            "User-Agent": "zotero-arxiv-daily",
+        }
+        stars = []
+        page = 1
+        while True:
+            resp = requests.get(
+                f"{GITHUB_API}/user/starred",
+                params={"per_page": 100, "page": page},
+                headers=headers,
+                timeout=60,
+            )
+            resp.raise_for_status()
+            batch = resp.json()
+            if not batch:
+                break
+            stars.extend(batch)
+            page += 1
+        cache_path = self._stars_cache_path()
+        cache = self._read_json_state(cache_path)
+        corpus = []
+        for star in stars:
+            repo = star["repo"]
+            full_name = repo["full_name"]
+            pushed_at = repo.get("pushed_at")
+            cached = cache.get(full_name)
+            if cached and cached.get("pushed_at") == pushed_at:
+                abstract = cached["abstract"]
+            else:
+                readme = fetch_readme(full_name, headers)
+                abstract = compose_repo_abstract(repo.get("description") or "", readme or "")
+                cache[full_name] = {"pushed_at": pushed_at, "abstract": abstract}
+            starred_at = star.get("starred_at")
+            if starred_at:
+                added_date = datetime.strptime(starred_at, "%Y-%m-%dT%H:%M:%SZ")
+            else:
+                added_date = datetime.now()
+            corpus.append(CorpusPaper(
+                title=full_name,
+                abstract=abstract,
+                added_date=added_date,
+                paths=["github-stars"],
+            ))
+        self._write_json_state(cache_path, cache)
+        logger.info(f"Fetched {len(corpus)} starred repos as GitHub corpus")
+        return corpus
+
     def filter_corpus(self, corpus:list[CorpusPaper]) -> list[CorpusPaper]:
         if self.include_path_patterns:
             logger.info(f"Selecting zotero papers matching include_path: {self.include_path_patterns}")

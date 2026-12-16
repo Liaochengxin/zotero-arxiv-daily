@@ -76,3 +76,54 @@ def test_get_block_html_contains_all_fields():
 def test_get_empty_html():
     html = get_empty_html()
     assert "No Papers Today" in html
+
+
+def _repo_paper(title, stars=42):
+    from zotero_arxiv_daily.protocol import Paper
+
+    return Paper(source="github_search", title=title, authors=[],
+                 abstract="desc", url=f"https://github.com/{title}",
+                 tldr="A repo TLDR.", score=7.5, categories=["science"], stars=stars)
+
+
+def test_render_email_includes_github_sections():
+    from zotero_arxiv_daily.construct_email import render_email
+
+    html = render_email(
+        [],
+        gh_picked=[_repo_paper("a/one")],
+        gh_trending=[_repo_paper("b/two", stars=7)],
+    )
+    assert "GitHub &middot; picked for you" in html
+    assert "GitHub &middot; trending today" in html
+    assert '<a href="https://github.com/a/one">a/one</a>' in html
+    assert "42" in html  # star count
+    assert "A repo TLDR." in html
+    assert "science" in html  # topics
+
+
+def test_render_email_omits_empty_github_sections():
+    from zotero_arxiv_daily.construct_email import render_email
+
+    html = render_email([], gh_picked=[_repo_paper("a/one")], gh_trending=[])
+    assert "trending today" not in html
+    assert "picked for you" in html
+
+
+def test_render_email_papers_only_unchanged():
+    from zotero_arxiv_daily.construct_email import render_email
+    from zotero_arxiv_daily.protocol import Paper
+
+    paper = Paper(source="arxiv", title="A paper", authors=["X Y"], abstract="abs",
+                  url="https://arxiv.org/abs/1", pdf_url="https://arxiv.org/pdf/1",
+                  tldr="tldr", score=7.0, categories=["cs.AI"])
+    html = render_email([paper])
+    assert "GitHub" not in html
+    assert "A paper" in html
+
+
+def test_render_email_all_empty_returns_empty_block():
+    from zotero_arxiv_daily.construct_email import render_email
+
+    html = render_email([], gh_picked=[], gh_trending=[])
+    assert "No Papers Today" in html

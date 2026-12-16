@@ -108,6 +108,50 @@ def get_block_html(
         categories=categories,
     )
 
+def get_repo_block_html(
+    title: str,
+    rate: str,
+    tldr: str,
+    repo_url: str,
+    stars,
+    topics: str,
+    badge: str,
+):
+    block_template = """
+    <table border="0" cellpadding="0" cellspacing="0" width="100%" style="font-family: Arial, sans-serif; border: 1px solid #ddd; border-radius: 8px; padding: 16px; background-color: #f0f4f8;">
+    <tr>
+        <td style="font-size: 18px; font-weight: bold; color: #333;">
+            <a href="{repo_url}">{title}</a>
+            <span style="font-size: 12px; color: #888; font-weight: normal;">&#11088; {stars} &middot; {badge}</span>
+        </td>
+    </tr>
+    <tr>
+        <td style="font-size: 13px; color: #666; padding: 4px 0;">
+            {topics}
+        </td>
+    </tr>
+    <tr>
+        <td style="font-size: 14px; color: #333; padding: 8px 0;">
+            <strong>Relevance:</strong> {rate}
+        </td>
+    </tr>
+    <tr>
+        <td style="font-size: 14px; color: #333; padding: 8px 0;">
+            <strong>TLDR:</strong> {tldr}
+        </td>
+    </tr>
+    </table>
+    """
+    return block_template.format(
+        title=title,
+        rate=rate,
+        tldr=tldr,
+        repo_url=repo_url,
+        stars="?" if stars is None else stars,
+        topics=topics,
+        badge=badge,
+    )
+
 def get_stars(score:float):
     full_star = '<span class="full-star">⭐</span>'
     half_star = '<span class="half-star">⭐</span>'
@@ -125,9 +169,12 @@ def get_stars(score:float):
         return '<div class="star-wrapper">'+full_star * full_star_num + half_star * half_star_num + '</div>'
 
 
-def render_email(papers:list[Paper]) -> str:
+def render_email(papers: list[Paper], gh_picked: list[Paper] | None = None,
+                 gh_trending: list[Paper] | None = None) -> str:
+    gh_picked = gh_picked or []
+    gh_trending = gh_trending or []
     parts = []
-    if len(papers) == 0 :
+    if len(papers) == 0 and not gh_picked and not gh_trending:
         return framework.replace('__CONTENT__', get_empty_html())
     
     for p in papers:
@@ -158,6 +205,22 @@ def render_email(papers:list[Paper]) -> str:
                 categories,
             )
         )
+
+    for header, repos, badge in (
+        ("GitHub &middot; picked for you", gh_picked, "picked for you"),
+        ("GitHub &middot; trending today", gh_trending, "trending"),
+    ):
+        if not repos:
+            continue
+        parts.append(
+            '<h2 style="font-family: Arial, sans-serif; color: #333;">{}</h2>'.format(header)
+        )
+        for p in repos:
+            rate = round(p.score, 1) if p.score is not None else "Unknown"
+            topics = ", ".join(p.categories or [])
+            parts.append(get_repo_block_html(
+                p.title, rate, p.tldr, p.url, p.stars, topics, badge,
+            ))
 
     content = '<br>' + '</br><br>'.join(parts) + '</br>'
     return framework.replace('__CONTENT__', content)

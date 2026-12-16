@@ -301,6 +301,7 @@ def test_run_no_papers_send_empty_true(config, monkeypatch, tmp_path):
 
 
 import copy
+import json
 
 
 class FakeResponse:
@@ -351,6 +352,7 @@ def test_fetch_stars_corpus_builds_and_caches(config, monkeypatch, tmp_path):
         return FakeResponse(json_data={"content": __import__("base64").b64encode(b"readme text").decode()})
 
     monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    monkeypatch.setattr(exec_mod, "sleep", lambda _: None)
     corpus = executor.fetch_stars_corpus()
     assert len(corpus) == 2
     assert corpus[0].title == "a/one"
@@ -380,6 +382,7 @@ def test_fetch_stars_corpus_reembeds_pushed_repo(config, monkeypatch, tmp_path):
         return FakeResponse(json_data={"content": __import__("base64").b64encode(b"r").decode()})
 
     monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    monkeypatch.setattr(exec_mod, "sleep", lambda _: None)
     executor.fetch_stars_corpus()
     pages[1] = [star_v2]
     executor.fetch_stars_corpus()
@@ -389,3 +392,38 @@ def test_fetch_stars_corpus_reembeds_pushed_repo(config, monkeypatch, tmp_path):
 def test_fetch_stars_corpus_disabled_without_token(config, monkeypatch, tmp_path):
     executor = make_executor(config, monkeypatch, tmp_path, token=None)
     assert executor.fetch_stars_corpus() == []
+
+
+def test_fetch_stars_corpus_transient_readme_failure_not_cached(config, monkeypatch, tmp_path):
+    """A None README (404 or transient error) yields a description-only
+    abstract for this run but is never written to the cache, so the next
+    run re-attempts the fetch."""
+    import zotero_arxiv_daily.executor as exec_mod
+
+    executor = make_executor(config, monkeypatch, tmp_path)
+    pages = {1: [_fake_star("a/one", "2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z")], 2: []}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        return FakeResponse(json_data=pages[params["page"]])
+
+    monkeypatch.setattr(exec_mod.requests, "get", fake_get)
+    monkeypatch.setattr(exec_mod, "sleep", lambda _: None)
+    readme_attempts = []
+
+    def failing_readme(full_name, headers):
+        readme_attempts.append(full_name)
+        return None
+
+    monkeypatch.setattr(exec_mod, "fetch_readme", failing_readme)
+
+    corpus = executor.fetch_stars_corpus()
+    assert len(readme_attempts) == 1
+    assert corpus[0].abstract == "desc"  # description-only fallback for this run
+
+    cache_file = tmp_path / ".github" / "state" / "github_stars_cache.json"
+    assert cache_file.exists()
+    assert "a/one" not in json.loads(cache_file.read_text())
+
+    # Next run re-attempts the fetch because nothing was cached
+    executor.fetch_stars_corpus()
+    assert len(readme_attempts) == 2

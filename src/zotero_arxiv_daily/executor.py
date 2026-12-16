@@ -10,6 +10,7 @@ import os
 import random
 import requests
 from datetime import datetime
+from time import sleep
 from .reranker import get_reranker_cls
 from .construct_email import render_email
 from .utils import send_email
@@ -114,7 +115,8 @@ class Executor:
         }
         stars = []
         page = 1
-        while True:
+        max_pages = 100  # ~10k stars; guards against a misbehaving endpoint
+        while page <= max_pages:
             resp = requests.get(
                 f"{GITHUB_API}/user/starred",
                 params={"per_page": 100, "page": page},
@@ -139,8 +141,13 @@ class Executor:
                 abstract = cached["abstract"]
             else:
                 readme = fetch_readme(full_name, headers)
+                sleep(0.5)
                 abstract = compose_repo_abstract(repo.get("description") or "", readme or "")
-                cache[full_name] = {"pushed_at": pushed_at, "abstract": abstract}
+                # fetch_readme returns None for both legit 404s and transient
+                # errors; only cache README-backed abstracts so a transient
+                # failure is retried on the next run instead of persisting.
+                if readme is not None:
+                    cache[full_name] = {"pushed_at": pushed_at, "abstract": abstract}
             starred_at = star.get("starred_at")
             if starred_at:
                 added_date = datetime.strptime(starred_at, "%Y-%m-%dT%H:%M:%SZ")
